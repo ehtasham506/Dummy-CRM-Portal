@@ -3,6 +3,8 @@
 import {
   ArrowRightLeft,
   CheckCircle2,
+  DatabaseZap,
+  Upload,
   Mail,
   MessageSquareText,
   Pencil,
@@ -33,6 +35,10 @@ const META: Record<ActivityType, { icon: typeof Mail; color: string }> = {
   email_sent: { icon: Mail, color: "bg-blue-100 text-blue-600" },
   call_logged: { icon: Phone, color: "bg-indigo-100 text-indigo-600" },
   meeting_held: { icon: Users, color: "bg-fuchsia-100 text-fuchsia-600" },
+  demo_data_reset: { icon: RotateCcw, color: "bg-amber-100 text-amber-700" },
+  demo_data_removed: { icon: Trash2, color: "bg-amber-100 text-amber-700" },
+  data_cleared: { icon: DatabaseZap, color: "bg-rose-100 text-rose-600" },
+  data_imported: { icon: Upload, color: "bg-sky-100 text-sky-600" },
 };
 
 export function ActivityFeed({ activities, limit }: { activities: Activity[]; limit?: number }) {

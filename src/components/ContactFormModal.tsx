@@ -2,11 +2,11 @@
 
 import { useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent } from "react";
+import { useAuth } from "@/lib/auth/AuthProvider";
 import { useCRM } from "@/lib/store";
 import {
   LEAD_SOURCES,
   LIFECYCLE_STAGES,
-  SALES_REPS,
   type Contact,
   type ContactInput,
   type LifecycleStage,
@@ -23,7 +23,7 @@ const EMPTY: ContactInput = {
   jobTitle: "",
   stage: "Subscriber",
   source: "Website",
-  owner: SALES_REPS[0],
+  ownerId: null,
   dealValue: 0,
   initialNote: "",
 };
@@ -56,7 +56,11 @@ export function ContactFormModal({
   contact?: Contact;
   defaultStage?: LifecycleStage;
 }) {
-  const { addContact, updateContact, contacts, notify } = useCRM();
+  const { addContact, updateContact, contacts, staff, getStaffName, notify } = useCRM();
+  const me = useAuth();
+  const [saving, setSaving] = useState(false);
+  // Owners: active staff, plus the current owner if they have since been deactivated.
+  const ownerOptions = staff.filter((s) => s.isActive || s.id === contact?.ownerId);
   const router = useRouter();
   const [values, setValues] = useState<ContactInput>(EMPTY);
   const [errors, setErrors] = useState<Errors>({});
@@ -74,19 +78,20 @@ export function ContactFormModal({
         jobTitle: contact.jobTitle,
         stage: contact.stage,
         source: contact.source,
-        owner: contact.owner,
+        ownerId: contact.ownerId,
         dealValue: contact.dealValue,
       });
     } else {
-      setValues({ ...EMPTY, stage: defaultStage ?? EMPTY.stage });
+      setValues({ ...EMPTY, stage: defaultStage ?? EMPTY.stage, ownerId: me.id });
     }
-  }, [open, contact, defaultStage]);
+  }, [open, contact, defaultStage, me.id]);
 
   const set = <K extends keyof ContactInput>(key: K, val: ContactInput[K]) =>
     setValues((v) => ({ ...v, [key]: val }));
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     const errs = validate(values, contacts, contact?.id);
     setErrors(errs);
     if (Object.keys(errs).length) return;
@@ -99,15 +104,21 @@ export function ContactFormModal({
       company: values.company.trim(),
       jobTitle: values.jobTitle.trim(),
     };
-    if (contact) {
-      updateContact(contact.id, clean);
-      notify(`${fullName(clean)} updated`);
-      onClose();
-    } else {
-      const created = addContact(clean);
-      notify(`${fullName(created)} added to contacts`);
-      onClose();
-      router.push(`/contacts/${created.id}`);
+    setSaving(true);
+    try {
+      if (contact) {
+        if (!(await updateContact(contact.id, clean))) return; // error toast shown; keep form open
+        notify(`${fullName(clean)} updated`);
+        onClose();
+      } else {
+        const created = await addContact(clean);
+        if (!created) return;
+        notify(`${fullName(created)} added to contacts`);
+        onClose();
+        router.push(`/contacts/${created.id}`);
+      }
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -123,8 +134,8 @@ export function ContactFormModal({
           <Button variant="secondary" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" form="contact-form">
-            {contact ? "Save changes" : "Create contact"}
+          <Button type="submit" form="contact-form" disabled={saving}>
+            {saving ? "Saving…" : contact ? "Save changes" : "Create contact"}
           </Button>
         </>
       }
@@ -188,9 +199,17 @@ export function ContactFormModal({
           </select>
         </Field>
         <Field label="Owner">
-          <select className={inputClass} value={values.owner} onChange={(e) => set("owner", e.target.value)}>
-            {SALES_REPS.map((s) => (
-              <option key={s}>{s}</option>
+          <select
+            className={inputClass}
+            value={values.ownerId ?? ""}
+            onChange={(e) => set("ownerId", e.target.value || null)}
+          >
+            <option value="">Unassigned</option>
+            {ownerOptions.map((s) => (
+              <option key={s.id} value={s.id}>
+                {getStaffName(s.id)}
+                {s.isActive ? "" : " (inactive)"}
+              </option>
             ))}
           </select>
         </Field>

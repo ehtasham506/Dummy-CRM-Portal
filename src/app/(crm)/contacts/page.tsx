@@ -30,8 +30,9 @@ import {
   PageHeader,
   StageBadge,
 } from "@/components/ui";
+import { useCan } from "@/lib/auth/AuthProvider";
 import { useCRM } from "@/lib/store";
-import { LEAD_SOURCES, LIFECYCLE_STAGES, SALES_REPS, type Contact, type LifecycleStage } from "@/lib/types";
+import { LEAD_SOURCES, LIFECYCLE_STAGES, type Contact, type LifecycleStage } from "@/lib/types";
 import { cn, downloadCSV, formatCurrency, formatDate, fullName, todayKey } from "@/lib/utils";
 
 type SortKey = "name" | "company" | "stage" | "dealValue" | "createdAt";
@@ -39,7 +40,9 @@ const PAGE_SIZE = 10;
 const DAY = 86_400_000;
 
 function ContactsView() {
-  const { contacts, ready, deleteContact, setStage, notify } = useCRM();
+  const { contacts, staff, ready, deleteContacts, setStages, getStaffName, notify } = useCRM();
+  const [busy, setBusy] = useState(false);
+  const canDelete = useCan("contacts.delete"); // display only; enforced by server + RLS
   const params = useSearchParams();
   const router = useRouter();
 
@@ -69,7 +72,7 @@ function ContactsView() {
     const now = Date.now();
     const list = contacts.filter((c) => {
       if (stage && c.stage !== stage) return false;
-      if (owner && c.owner !== owner) return false;
+      if (owner && (owner === "__unassigned" ? c.ownerId !== null : c.ownerId !== owner)) return false;
       if (source && c.source !== source) return false;
       if (
         newOnly &&
@@ -146,7 +149,7 @@ function ContactsView() {
         c.jobTitle,
         c.stage,
         c.source,
-        c.owner,
+        getStaffName(c.ownerId),
         c.dealValue,
         c.createdAt.slice(0, 10),
       ]),
@@ -208,9 +211,12 @@ function ContactsView() {
             </select>
             <select className={cn(inputClass, "lg:w-36")} value={owner} onChange={(e) => setOwner(e.target.value)}>
               <option value="">All owners</option>
-              {SALES_REPS.map((s) => (
-                <option key={s}>{s}</option>
+              {staff.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {getStaffName(s.id)}
+                </option>
               ))}
+              <option value="__unassigned">Unassigned</option>
             </select>
             <select className={cn(inputClass, "lg:w-36")} value={source} onChange={(e) => setSource(e.target.value)}>
               <option value="">All sources</option>
@@ -247,12 +253,21 @@ function ContactsView() {
                 <select
                   className={cn(inputClass, "w-auto py-1.5")}
                   value=""
-                  onChange={(e) => {
+                  disabled={busy}
+                  onChange={async (e) => {
                     const s = e.target.value as LifecycleStage;
                     if (!s) return;
-                    selectedContacts.forEach((c) => setStage(c.id, s));
-                    notify(`Moved ${selected.size} contact${selected.size === 1 ? "" : "s"} to ${s}`);
-                    setSelected(new Set());
+                    const count = selectedContacts.length;
+                    setBusy(true);
+                    const ok = await setStages(
+                      selectedContacts.map((c) => c.id),
+                      s,
+                    );
+                    setBusy(false);
+                    if (ok) {
+                      notify(`Moved ${count} contact${count === 1 ? "" : "s"} to ${s}`);
+                      setSelected(new Set());
+                    }
                   }}
                 >
                   <option value="">Change stage…</option>
@@ -260,9 +275,11 @@ function ContactsView() {
                     <option key={s}>{s}</option>
                   ))}
                 </select>
-                <Button variant="danger" size="sm" onClick={() => setToDelete(selectedContacts)}>
-                  <Trash2 className="h-3.5 w-3.5" /> Delete
-                </Button>
+                {canDelete && (
+                  <Button variant="danger" size="sm" onClick={() => setToDelete(selectedContacts)}>
+                    <Trash2 className="h-3.5 w-3.5" /> Delete
+                  </Button>
+                )}
                 <Button variant="ghost" size="sm" onClick={() => setSelected(new Set())}>
                   Clear
                 </Button>
@@ -382,14 +399,16 @@ function ContactsView() {
                           >
                             <Pencil className="h-4 w-4" />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => setToDelete([c])}
-                            className="rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                            aria-label="Delete"
-                          >
-                            <Trash2 className="h-4 w-4" />
-                          </button>
+                          {canDelete && (
+                            <button
+                              type="button"
+                              onClick={() => setToDelete([c])}
+                              className="rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                              aria-label="Delete"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -429,14 +448,16 @@ function ContactsView() {
                     >
                       <Pencil className="h-4 w-4" />
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setToDelete([c])}
-                      className="rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                      aria-label="Delete"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </button>
+                    {canDelete && (
+                      <button
+                        type="button"
+                        onClick={() => setToDelete([c])}
+                        className="rounded-md p-1.5 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                        aria-label="Delete"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </button>
+                    )}
                   </div>
                 </li>
               ))}
@@ -482,13 +503,20 @@ function ContactsView() {
         }
         onConfirm={() => {
           if (!toDelete) return;
-          toDelete.forEach((c) => deleteContact(c.id));
-          setSelected((s) => {
-            const n = new Set(s);
-            toDelete.forEach((c) => n.delete(c.id));
-            return n;
+          if (!canDelete) {
+            notify("Only an admin can delete contacts", "error");
+            return;
+          }
+          const targets = toDelete;
+          void deleteContacts(targets.map((c) => c.id)).then((ok) => {
+            if (!ok) return;
+            setSelected((s) => {
+              const n = new Set(s);
+              targets.forEach((c) => n.delete(c.id));
+              return n;
+            });
+            notify(targets.length === 1 ? `${fullName(targets[0])} deleted` : `${targets.length} contacts deleted`);
           });
-          notify(toDelete.length === 1 ? `${fullName(toDelete[0])} deleted` : `${toDelete.length} contacts deleted`);
         }}
       />
     </>

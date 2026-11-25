@@ -10,25 +10,31 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { buildSeedData } from "./seed";
+import * as api from "./crm/actions";
+import type { ActionResult, ImportCounts } from "./crm/errors";
+import type { CRMSnapshot } from "./crm/queries";
 import type {
   Activity,
-  ActivityType,
   Contact,
   ContactInput,
   LifecycleStage,
+  StaffMember,
   Task,
   TaskInput,
 } from "./types";
-import { fullName, uid } from "./utils";
+import { uid } from "./utils";
 
-const STORAGE_KEY = "dummy-crm-portal:v1";
-
-interface CRMData {
-  contacts: Contact[];
-  tasks: Task[];
-  activities: Activity[];
-}
+/**
+ * Client-side CRM state.
+ *
+ * SOURCE OF TRUTH: Supabase Postgres. The (crm) layout loads a snapshot on
+ * the server; every change goes through a server action (src/lib/crm/actions.ts)
+ * that re-checks the user's permissions, and the database applies RLS.
+ * Nothing is stored in localStorage any more.
+ *
+ * Stage changes and task check-offs update the screen instantly and roll back
+ * if the server refuses; other changes wait for the server's answer.
+ */
 
 export interface Toast {
   id: string;
@@ -36,22 +42,35 @@ export interface Toast {
   tone: "success" | "error" | "info";
 }
 
-interface CRMContextValue extends CRMData {
+interface CRMContextValue {
+  contacts: Contact[];
+  tasks: Task[];
+  activities: Activity[];
+  staff: StaffMember[];
+  /** True once data has loaded successfully. */
   ready: boolean;
+  loadError: string | null;
+  refreshing: boolean;
+  refresh: () => Promise<void>;
   getContact: (id: string) => Contact | undefined;
-  addContact: (input: ContactInput) => Contact;
-  updateContact: (id: string, input: Partial<ContactInput>) => void;
-  deleteContact: (id: string) => void;
-  setStage: (id: string, stage: LifecycleStage) => void;
-  addNote: (contactId: string, content: string) => void;
-  deleteNote: (contactId: string, noteId: string) => void;
-  logInteraction: (contactId: string, type: "email_sent" | "call_logged" | "meeting_held") => void;
-  addTask: (input: TaskInput) => void;
-  updateTask: (id: string, input: Partial<TaskInput>) => void;
-  toggleTask: (id: string) => void;
-  deleteTask: (id: string) => void;
-  resetDemoData: () => void;
-  clearAllData: () => void;
+  getStaffName: (id: string | null) => string;
+  addContact: (input: ContactInput) => Promise<Contact | null>;
+  updateContact: (id: string, input: ContactInput) => Promise<boolean>;
+  deleteContact: (id: string) => Promise<boolean>;
+  deleteContacts: (ids: string[]) => Promise<boolean>;
+  setStage: (id: string, stage: LifecycleStage) => Promise<boolean>;
+  setStages: (ids: string[], stage: LifecycleStage) => Promise<boolean>;
+  addNote: (contactId: string, content: string) => Promise<boolean>;
+  deleteNote: (contactId: string, noteId: string) => Promise<boolean>;
+  logInteraction: (contactId: string, type: "email_sent" | "call_logged" | "meeting_held") => Promise<boolean>;
+  addTask: (input: TaskInput) => Promise<boolean>;
+  updateTask: (id: string, input: TaskInput) => Promise<boolean>;
+  toggleTask: (id: string) => Promise<boolean>;
+  deleteTask: (id: string) => Promise<boolean>;
+  resetDemoData: () => Promise<boolean>;
+  removeDemoData: () => Promise<boolean>;
+  clearAllData: (confirmation: string) => Promise<boolean>;
+  importData: (payload: unknown) => Promise<ImportCounts | null>;
   toasts: Toast[];
   notify: (message: string, tone?: Toast["tone"]) => void;
   dismissToast: (id: string) => void;
@@ -59,282 +78,327 @@ interface CRMContextValue extends CRMData {
 
 const CRMContext = createContext<CRMContextValue | null>(null);
 
-function loadData(): CRMData {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as CRMData;
-      if (Array.isArray(parsed.contacts) && Array.isArray(parsed.tasks) && Array.isArray(parsed.activities)) {
-        return parsed;
-      }
-    }
-  } catch {
-    // corrupted or unavailable storage: fall back to seed data
-  }
-  return buildSeedData();
-}
+const EMPTY: CRMSnapshot = { contacts: [], tasks: [], activities: [], staff: [] };
+/** Re-sync with the database when the tab regains focus (other staff may have made changes). */
+const FOCUS_REFRESH_MS = 60_000;
 
-export function CRMProvider({ children }: { children: ReactNode }) {
-  const [data, setData] = useState<CRMData>({ contacts: [], tasks: [], activities: [] });
-  const [ready, setReady] = useState(false);
+export function CRMProvider({
+  initialData,
+  initialError,
+  children,
+}: {
+  initialData: CRMSnapshot | null;
+  initialError?: string | null;
+  children: ReactNode;
+}) {
+  const [data, setData] = useState<CRMSnapshot>(initialData ?? EMPTY);
+  const [ready, setReady] = useState(initialData !== null);
+  const [loadError, setLoadError] = useState<string | null>(initialData ? null : (initialError ?? "Could not load CRM data."));
+  const [refreshing, setRefreshing] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const lastSync = useRef(Date.now());
   const dataRef = useRef(data);
   dataRef.current = data;
 
-  useEffect(() => {
-    setData(loadData());
-    setReady(true);
-  }, []);
-
-  useEffect(() => {
-    if (!ready) return;
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-    } catch {
-      // storage full or unavailable; data stays in memory for this session
-    }
-  }, [data, ready]);
-
-  // Keep multiple tabs in sync
-  useEffect(() => {
-    const onStorage = (e: StorageEvent) => {
-      if (e.key === STORAGE_KEY && e.newValue) {
-        try {
-          setData(JSON.parse(e.newValue) as CRMData);
-        } catch {
-          /* ignore */
-        }
-      }
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, []);
-
-  const dismissToast = useCallback((id: string) => {
-    setToasts((t) => t.filter((x) => x.id !== id));
-  }, []);
-
+  // ---------------------------------------------------------------- toasts
+  const dismissToast = useCallback((id: string) => setToasts((t) => t.filter((x) => x.id !== id)), []);
   const notify = useCallback(
     (message: string, tone: Toast["tone"] = "success") => {
       const id = uid("toast");
       setToasts((t) => [...t, { id, message, tone }]);
-      setTimeout(() => dismissToast(id), 3200);
+      setTimeout(() => dismissToast(id), tone === "error" ? 6000 : 3200);
     },
     [dismissToast],
   );
 
-  const activity = (type: ActivityType, description: string, contactId: string | null): Activity => ({
-    id: uid("a"),
-    type,
-    description,
-    contactId,
-    timestamp: new Date().toISOString(),
-  });
-
-  const getContact = useCallback(
-    (id: string) => data.contacts.find((c) => c.id === id),
-    [data.contacts],
+  /** Show the server's error/warning; return the payload on success. */
+  const settle = useCallback(
+    <T,>(result: ActionResult<T>): T | null => {
+      if (!result.ok) {
+        notify(result.error, "error");
+        return null;
+      }
+      if (result.warning) notify(result.warning, "info");
+      return result.data;
+    },
+    [notify],
   );
 
-  const addContact = useCallback((input: ContactInput): Contact => {
-    const now = new Date().toISOString();
-    const { initialNote, ...rest } = input;
-    const contact: Contact = {
-      ...rest,
-      id: uid("c"),
-      notes: initialNote?.trim()
-        ? [{ id: uid("n"), content: initialNote.trim(), createdAt: now }]
-        : [],
-      createdAt: now,
-      updatedAt: now,
-      lastContactedAt: null,
-    };
-    setData((d) => ({
-      ...d,
-      contacts: [contact, ...d.contacts],
-      activities: [
-        activity("contact_created", `${fullName(contact)} was added as ${contact.stage === "Engaged" ? "an" : "a"} ${contact.stage}`, contact.id),
-        ...d.activities,
-      ],
-    }));
-    return contact;
-  }, []);
-
-  const updateContact = useCallback((id: string, input: Partial<ContactInput>) => {
-    setData((d) => {
-      const existing = d.contacts.find((c) => c.id === id);
-      if (!existing) return d;
-      const { initialNote, ...rest } = input;
-      const updated: Contact = { ...existing, ...rest, updatedAt: new Date().toISOString() };
-      const newActivities: Activity[] = [];
-      if (rest.stage && rest.stage !== existing.stage) {
-        newActivities.push(
-          activity("stage_changed", `${fullName(updated)} moved from ${existing.stage} to ${rest.stage}`, id),
-        );
+  /** Network failures (offline, server down) surface as a toast, not a crash. */
+  const call = useCallback(
+    async <T,>(fn: () => Promise<ActionResult<T>>): Promise<T | null> => {
+      try {
+        return settle(await fn());
+      } catch {
+        notify("Couldn't reach the server. Check your connection and try again.", "error");
+        return null;
       }
-      newActivities.push(activity("contact_updated", `Contact details updated for ${fullName(updated)}`, id));
+    },
+    [notify, settle],
+  );
+
+  const applySnapshot = useCallback((snapshot: CRMSnapshot) => {
+    setData(snapshot);
+    setReady(true);
+    setLoadError(null);
+    lastSync.current = Date.now();
+  }, []);
+
+  const setActivities = (activities: Activity[]) => setData((d) => ({ ...d, activities }));
+
+  // ---------------------------------------------------------------- refresh
+  const refresh = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const result = await api.loadCRMData();
+      if (result.ok) applySnapshot(result.data);
+      else if (!dataRef.current.contacts.length) setLoadError(result.error);
+      else notify(result.error, "error");
+    } catch {
+      if (!ready) setLoadError("Couldn't reach the server. Check your connection and try again.");
+    } finally {
+      setRefreshing(false);
+    }
+  }, [applySnapshot, notify, ready]);
+
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === "visible" && Date.now() - lastSync.current > FOCUS_REFRESH_MS) {
+        void refresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [refresh]);
+
+  // ---------------------------------------------------------------- lookups
+  const getContact = useCallback((id: string) => data.contacts.find((c) => c.id === id), [data.contacts]);
+
+  const getStaffName = useCallback(
+    (id: string | null) => {
+      if (!id) return "Unassigned";
+      const member = data.staff.find((s) => s.id === id);
+      if (!member) return "Former staff member";
+      return member.fullName.trim() || member.email;
+    },
+    [data.staff],
+  );
+
+  // ---------------------------------------------------------------- contacts
+  const replaceContacts = (updated: Contact[]) =>
+    setData((d) => {
+      const byId = new Map(updated.map((c) => [c.id, c]));
       return {
         ...d,
-        contacts: d.contacts.map((c) => (c.id === id ? updated : c)),
-        activities: [...newActivities, ...d.activities],
+        // keep the notes we already have; the server returns contact fields only
+        contacts: d.contacts.map((c) => (byId.has(c.id) ? { ...byId.get(c.id)!, notes: c.notes } : c)),
       };
     });
-  }, []);
 
-  const deleteContact = useCallback((id: string) => {
-    setData((d) => {
-      const existing = d.contacts.find((c) => c.id === id);
-      if (!existing) return d;
-      return {
-        contacts: d.contacts.filter((c) => c.id !== id),
-        tasks: d.tasks.map((t) => (t.contactId === id ? { ...t, contactId: null } : t)),
-        activities: [
-          activity("contact_deleted", `${fullName(existing)} was deleted`, null),
-          ...d.activities.map((a) => (a.contactId === id ? { ...a, contactId: null } : a)),
-        ],
-      };
-    });
-  }, []);
+  const addContact = useCallback(
+    async (input: ContactInput) => {
+      const res = await call(() => api.createContact(input));
+      if (!res) return null;
+      setData((d) => ({ ...d, contacts: [res.contact, ...d.contacts], activities: res.activities }));
+      return res.contact;
+    },
+    [call],
+  );
 
-  const setStage = useCallback((id: string, stage: LifecycleStage) => {
-    setData((d) => {
-      const existing = d.contacts.find((c) => c.id === id);
-      if (!existing || existing.stage === stage) return d;
-      return {
+  const updateContact = useCallback(
+    async (id: string, input: ContactInput) => {
+      const { initialNote: _ignored, ...fields } = input;
+      const res = await call(() => api.updateContact(id, fields));
+      if (!res) return false;
+      replaceContacts([res.contact]);
+      setActivities(res.activities);
+      return true;
+    },
+    [call],
+  );
+
+  const deleteContacts = useCallback(
+    async (ids: string[]) => {
+      const res = await call(() => api.deleteContacts(ids));
+      if (!res) return false;
+      const gone = new Set(res.deletedIds);
+      setData((d) => ({
+        ...d,
+        contacts: d.contacts.filter((c) => !gone.has(c.id)),
+        tasks: d.tasks.map((t) => (t.contactId && gone.has(t.contactId) ? { ...t, contactId: null } : t)),
+        activities: res.activities,
+      }));
+      return true;
+    },
+    [call],
+  );
+
+  const deleteContact = useCallback((id: string) => deleteContacts([id]), [deleteContacts]);
+
+  const setStages = useCallback(
+    async (ids: string[], stage: LifecycleStage) => {
+      const before = dataRef.current.contacts;
+      const changing = new Set(ids.filter((id) => before.find((c) => c.id === id)?.stage !== stage));
+      if (changing.size === 0) return true;
+      // optimistic
+      setData((d) => ({ ...d, contacts: d.contacts.map((c) => (changing.has(c.id) ? { ...c, stage } : c)) }));
+      const res = await call(() => api.setContactsStage([...changing], stage));
+      if (!res) {
+        const original = new Map(before.map((c) => [c.id, c.stage]));
+        setData((d) => ({
+          ...d,
+          contacts: d.contacts.map((c) => (changing.has(c.id) ? { ...c, stage: original.get(c.id) ?? c.stage } : c)),
+        }));
+        return false;
+      }
+      replaceContacts(res.contacts);
+      setActivities(res.activities);
+      return true;
+    },
+    [call],
+  );
+
+  const setStage = useCallback((id: string, stage: LifecycleStage) => setStages([id], stage), [setStages]);
+
+  // ---------------------------------------------------------------- notes
+  const addNote = useCallback(
+    async (contactId: string, content: string) => {
+      const res = await call(() => api.addNote(contactId, content));
+      if (!res) return false;
+      setData((d) => ({
+        ...d,
+        contacts: d.contacts.map((c) => (c.id === contactId ? { ...c, notes: [res.note, ...c.notes] } : c)),
+        activities: res.activities,
+      }));
+      return true;
+    },
+    [call],
+  );
+
+  const deleteNote = useCallback(
+    async (contactId: string, noteId: string) => {
+      const res = await call(() => api.deleteNote(noteId));
+      if (!res) return false;
+      setData((d) => ({
         ...d,
         contacts: d.contacts.map((c) =>
-          c.id === id ? { ...c, stage, updatedAt: new Date().toISOString() } : c,
+          c.id === contactId ? { ...c, notes: c.notes.filter((n) => n.id !== noteId) } : c,
         ),
-        activities: [
-          activity("stage_changed", `${fullName(existing)} moved from ${existing.stage} to ${stage}`, id),
-          ...d.activities,
-        ],
-      };
-    });
-  }, []);
-
-  const addNote = useCallback((contactId: string, content: string) => {
-    setData((d) => {
-      const existing = d.contacts.find((c) => c.id === contactId);
-      if (!existing) return d;
-      const now = new Date().toISOString();
-      return {
-        ...d,
-        contacts: d.contacts.map((c) =>
-          c.id === contactId
-            ? { ...c, notes: [{ id: uid("n"), content, createdAt: now }, ...c.notes], updatedAt: now }
-            : c,
-        ),
-        activities: [activity("note_added", `Note added to ${fullName(existing)}`, contactId), ...d.activities],
-      };
-    });
-  }, []);
-
-  const deleteNote = useCallback((contactId: string, noteId: string) => {
-    setData((d) => ({
-      ...d,
-      contacts: d.contacts.map((c) =>
-        c.id === contactId ? { ...c, notes: c.notes.filter((n) => n.id !== noteId) } : c,
-      ),
-    }));
-  }, []);
+      }));
+      return true;
+    },
+    [call],
+  );
 
   const logInteraction = useCallback(
-    (contactId: string, type: "email_sent" | "call_logged" | "meeting_held") => {
-      setData((d) => {
-        const existing = d.contacts.find((c) => c.id === contactId);
-        if (!existing) return d;
-        const now = new Date().toISOString();
-        const name = fullName(existing);
-        const desc =
-          type === "email_sent"
-            ? `Logged an email to ${name}`
-            : type === "call_logged"
-              ? `Logged a call with ${name}`
-              : `Logged a meeting with ${name}`;
-        return {
-          ...d,
-          contacts: d.contacts.map((c) =>
-            c.id === contactId ? { ...c, lastContactedAt: now, updatedAt: now } : c,
-          ),
-          activities: [activity(type, desc, contactId), ...d.activities],
-        };
-      });
+    async (contactId: string, type: "email_sent" | "call_logged" | "meeting_held") => {
+      const res = await call(() => api.logInteraction(contactId, type));
+      if (!res) return false;
+      setData((d) => ({
+        ...d,
+        contacts: d.contacts.map((c) => (c.id === contactId ? { ...c, lastContactedAt: res.lastContactedAt } : c)),
+        activities: res.activities,
+      }));
+      return true;
     },
-    [],
+    [call],
   );
 
-  const addTask = useCallback((input: TaskInput) => {
-    const task: Task = {
-      ...input,
-      id: uid("t"),
-      completed: false,
-      createdAt: new Date().toISOString(),
-      completedAt: null,
-    };
-    setData((d) => ({
-      ...d,
-      tasks: [task, ...d.tasks],
-      activities: [activity("task_created", `Task created: ${task.title}`, task.contactId), ...d.activities],
-    }));
-  }, []);
+  // ---------------------------------------------------------------- tasks
+  const replaceTask = (task: Task) =>
+    setData((d) => ({ ...d, tasks: d.tasks.map((t) => (t.id === task.id ? task : t)) }));
 
-  const updateTask = useCallback((id: string, input: Partial<TaskInput>) => {
-    setData((d) => ({
-      ...d,
-      tasks: d.tasks.map((t) => (t.id === id ? { ...t, ...input } : t)),
-    }));
-  }, []);
+  const addTask = useCallback(
+    async (input: TaskInput) => {
+      const res = await call(() => api.createTask(input));
+      if (!res) return false;
+      setData((d) => ({ ...d, tasks: [res.task, ...d.tasks], activities: res.activities }));
+      return true;
+    },
+    [call],
+  );
 
-  const toggleTask = useCallback((id: string) => {
-    setData((d) => {
-      const t = d.tasks.find((x) => x.id === id);
-      if (!t) return d;
-      const completed = !t.completed;
-      return {
-        ...d,
-        tasks: d.tasks.map((x) =>
-          x.id === id
-            ? { ...x, completed, completedAt: completed ? new Date().toISOString() : null }
-            : x,
-        ),
-        activities: [
-          activity(
-            completed ? "task_completed" : "task_reopened",
-            `${completed ? "Completed" : "Reopened"} task: ${t.title}`,
-            t.contactId,
-          ),
-          ...d.activities,
-        ],
-      };
-    });
-  }, []);
+  const updateTask = useCallback(
+    async (id: string, input: TaskInput) => {
+      const res = await call(() => api.updateTask(id, input));
+      if (!res) return false;
+      replaceTask(res.task);
+      return true;
+    },
+    [call],
+  );
 
-  const deleteTask = useCallback((id: string) => {
-    setData((d) => {
-      const t = d.tasks.find((x) => x.id === id);
-      if (!t) return d;
-      return {
-        ...d,
-        tasks: d.tasks.filter((x) => x.id !== id),
-        activities: [activity("task_deleted", `Deleted task: ${t.title}`, t.contactId), ...d.activities],
-      };
-    });
-  }, []);
+  const toggleTask = useCallback(
+    async (id: string) => {
+      const task = dataRef.current.tasks.find((t) => t.id === id);
+      if (!task) return false;
+      const completed = !task.completed;
+      replaceTask({ ...task, completed, completedAt: completed ? new Date().toISOString() : null }); // optimistic
+      const res = await call(() => api.setTaskCompleted(id, completed));
+      if (!res) {
+        replaceTask(task); // roll back
+        return false;
+      }
+      replaceTask(res.task);
+      setActivities(res.activities);
+      return true;
+    },
+    [call],
+  );
 
-  const resetDemoData = useCallback(() => setData(buildSeedData()), []);
-  const clearAllData = useCallback(() => setData({ contacts: [], tasks: [], activities: [] }), []);
+  const deleteTask = useCallback(
+    async (id: string) => {
+      const res = await call(() => api.deleteTask(id));
+      if (!res) return false;
+      setData((d) => ({ ...d, tasks: d.tasks.filter((t) => t.id !== id), activities: res.activities }));
+      return true;
+    },
+    [call],
+  );
+
+  // ---------------------------------------------------------------- admin tools
+  const runSnapshotAction = useCallback(
+    async (fn: () => Promise<ActionResult<CRMSnapshot>>) => {
+      const res = await call(fn);
+      if (!res) return false;
+      applySnapshot(res);
+      return true;
+    },
+    [applySnapshot, call],
+  );
+
+  const resetDemoData = useCallback(() => runSnapshotAction(api.resetDemoData), [runSnapshotAction]);
+  const removeDemoData = useCallback(() => runSnapshotAction(api.removeDemoData), [runSnapshotAction]);
+  const clearAllData = useCallback(
+    (confirmation: string) => runSnapshotAction(() => api.clearAllData(confirmation)),
+    [runSnapshotAction],
+  );
+
+  const importData = useCallback(
+    async (payload: unknown) => {
+      const res = await call(() => api.importBackup(payload));
+      if (!res) return null;
+      applySnapshot(res.snapshot);
+      return res.counts;
+    },
+    [applySnapshot, call],
+  );
 
   const value = useMemo<CRMContextValue>(
     () => ({
       ...data,
-      activities: data.activities.slice(0, 200),
       ready,
+      loadError,
+      refreshing,
+      refresh,
       getContact,
+      getStaffName,
       addContact,
       updateContact,
       deleteContact,
+      deleteContacts,
       setStage,
+      setStages,
       addNote,
       deleteNote,
       logInteraction,
@@ -343,7 +407,9 @@ export function CRMProvider({ children }: { children: ReactNode }) {
       toggleTask,
       deleteTask,
       resetDemoData,
+      removeDemoData,
       clearAllData,
+      importData,
       toasts,
       notify,
       dismissToast,
@@ -351,11 +417,17 @@ export function CRMProvider({ children }: { children: ReactNode }) {
     [
       data,
       ready,
+      loadError,
+      refreshing,
+      refresh,
       getContact,
+      getStaffName,
       addContact,
       updateContact,
       deleteContact,
+      deleteContacts,
       setStage,
+      setStages,
       addNote,
       deleteNote,
       logInteraction,
@@ -364,7 +436,9 @@ export function CRMProvider({ children }: { children: ReactNode }) {
       toggleTask,
       deleteTask,
       resetDemoData,
+      removeDemoData,
       clearAllData,
+      importData,
       toasts,
       notify,
       dismissToast,

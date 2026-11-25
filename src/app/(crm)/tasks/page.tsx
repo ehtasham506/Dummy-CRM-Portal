@@ -5,6 +5,7 @@ import { useMemo, useState } from "react";
 import { TaskFormModal } from "@/components/TaskFormModal";
 import { TaskItem } from "@/components/TaskItem";
 import { Button, Card, ConfirmDialog, EmptyState, inputClass, LoadingScreen, PageHeader } from "@/components/ui";
+import { useCan } from "@/lib/auth/AuthProvider";
 import { useCRM } from "@/lib/store";
 import { TASK_PRIORITIES, TASK_TYPES, type Task } from "@/lib/types";
 import { cn, dueStatus, fullName } from "@/lib/utils";
@@ -15,6 +16,7 @@ const PRIORITY_RANK = { High: 0, Medium: 1, Low: 2 } as const;
 
 export default function TasksPage() {
   const { tasks, ready, deleteTask, getContact, notify } = useCRM();
+  const canDelete = useCan("tasks.delete"); // display only; enforced by server + RLS
   const [view, setView] = useState<View>("open");
   const [query, setQuery] = useState("");
   const [type, setType] = useState("");
@@ -205,7 +207,7 @@ export default function TasksPage() {
                       setEditing(task);
                       setFormOpen(true);
                     }}
-                    onDelete={setToDelete}
+                    onDelete={canDelete ? setToDelete : undefined}
                   />
                 ))}
               </div>
@@ -221,9 +223,9 @@ export default function TasksPage() {
         title="Delete task?"
         message={`"${toDelete?.title}" will be permanently removed.`}
         onConfirm={() => {
+          if (toDelete && !canDelete) return notify("Only an admin can delete tasks", "error");
           if (toDelete) {
-            deleteTask(toDelete.id);
-            notify("Task deleted", "info");
+            void deleteTask(toDelete.id).then((ok) => ok && notify("Task deleted", "info"));
           }
         }}
       />

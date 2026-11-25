@@ -27,6 +27,7 @@ export function TaskFormModal({
     contactId: null,
   });
   const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -59,20 +60,19 @@ export function TaskFormModal({
 
   const set = <K extends keyof TaskInput>(k: K, v: TaskInput[K]) => setValues((s) => ({ ...s, [k]: v }));
 
-  const submit = (e: FormEvent) => {
+  const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (saving) return;
     if (!values.title.trim()) {
       setError("Title is required");
       return;
     }
     const clean = { ...values, title: values.title.trim(), description: values.description.trim() };
-    if (task) {
-      updateTask(task.id, clean);
-      notify("Task updated");
-    } else {
-      addTask(clean);
-      notify("Task created");
-    }
+    setSaving(true);
+    const ok = task ? await updateTask(task.id, clean) : await addTask(clean);
+    setSaving(false);
+    if (!ok) return; // the error is shown as a toast; keep the form open
+    notify(task ? "Task updated" : "Task created");
     onClose();
   };
 
@@ -87,8 +87,8 @@ export function TaskFormModal({
           <Button variant="secondary" onClick={onClose}>
             Cancel
           </Button>
-          <Button type="submit" form="task-form">
-            {task ? "Save changes" : "Create task"}
+          <Button type="submit" form="task-form" disabled={saving}>
+            {saving ? "Saving…" : task ? "Save changes" : "Create task"}
           </Button>
         </>
       }

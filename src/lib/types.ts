@@ -26,6 +26,8 @@ export interface Note {
   id: string;
   content: string;
   createdAt: string;
+  /** Staff member who wrote the note (null for imported/demo notes or removed accounts). */
+  authorId: string | null;
 }
 
 export interface Contact {
@@ -38,12 +40,15 @@ export interface Contact {
   jobTitle: string;
   stage: LifecycleStage;
   source: LeadSource;
-  owner: string;
+  /** Staff member responsible for the contact (profiles.id), or null if unassigned. */
+  ownerId: string | null;
   dealValue: number;
   notes: Note[];
   createdAt: string;
   updatedAt: string;
   lastContactedAt: string | null;
+  /** Fictional seed data (removed before clinic handover). */
+  isDemo: boolean;
 }
 
 export const TASK_TYPES = ["Call", "Email", "Meeting", "Follow-up", "To-do"] as const;
@@ -77,7 +82,12 @@ export type ActivityType =
   | "task_deleted"
   | "email_sent"
   | "call_logged"
-  | "meeting_held";
+  | "meeting_held"
+  // admin audit entries (written by the database)
+  | "demo_data_reset"
+  | "demo_data_removed"
+  | "data_cleared"
+  | "data_imported";
 
 export interface Activity {
   id: string;
@@ -89,9 +99,16 @@ export interface Activity {
 
 export type ContactInput = Omit<
   Contact,
-  "id" | "notes" | "createdAt" | "updatedAt" | "lastContactedAt"
+  "id" | "notes" | "createdAt" | "updatedAt" | "lastContactedAt" | "isDemo"
 > & { initialNote?: string };
 
 export type TaskInput = Omit<Task, "id" | "createdAt" | "completedAt" | "completed">;
 
-export const SALES_REPS = ["Alex Morgan", "Jordan Lee", "Priya Shah", "Sam Carter"] as const;
+/** A clinic account, as shown in owner pickers and filters. */
+export interface StaffMember {
+  id: string;
+  fullName: string;
+  email: string;
+  role: "admin" | "staff";
+  isActive: boolean;
+}
