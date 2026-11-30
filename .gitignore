@@ -3,4 +3,12 @@ node_modules
 out
 next-env.d.ts
 *.tsbuildinfo
-.env*.local
+
+# Environment files: never commit real credentials.
+.env
+.env.*
+!.env.example
+
+# Supabase CLI local state (if the CLI is ever used)
+supabase/.temp
+supabase/.branches

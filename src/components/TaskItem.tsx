@@ -42,9 +42,11 @@ export function TaskItem({
     >
       <button
         type="button"
-        onClick={() => {
-          toggleTask(task.id);
-          notify(task.completed ? "Task reopened" : "Task completed", task.completed ? "info" : "success");
+        onClick={async () => {
+          const wasCompleted = task.completed;
+          if (await toggleTask(task.id)) {
+            notify(wasCompleted ? "Task reopened" : "Task completed", wasCompleted ? "info" : "success");
+          }
         }}
         className={cn(
           "mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 transition-colors",

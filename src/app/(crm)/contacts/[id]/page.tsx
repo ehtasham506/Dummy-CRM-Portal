@@ -36,6 +36,7 @@ import {
   LoadingScreen,
   StageBadge,
 } from "@/components/ui";
+import { useAuth, useCan } from "@/lib/auth/AuthProvider";
 import { useCRM } from "@/lib/store";
 import { LIFECYCLE_STAGES, type LifecycleStage, type Task } from "@/lib/types";
 import { cn, formatCurrency, formatDate, formatDateTime, fullName, STAGE_STYLES, timeAgo } from "@/lib/utils";
@@ -57,8 +58,26 @@ type Tab = "notes" | "tasks" | "activity";
 export default function ContactDetailPage() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
-  const { ready, getContact, tasks, activities, setStage, addNote, deleteNote, deleteContact, deleteTask, logInteraction, notify } =
-    useCRM();
+  const {
+    ready,
+    getContact,
+    getStaffName,
+    tasks,
+    activities,
+    setStage,
+    addNote,
+    deleteNote,
+    deleteContact,
+    deleteTask,
+    logInteraction,
+    notify,
+  } = useCRM();
+  const me = useAuth();
+  const canDeleteAnyNote = useCan("notes.deleteAny");
+  const [savingNote, setSavingNote] = useState(false);
+  // Display only: deletes are enforced by server actions + RLS.
+  const canDeleteContact = useCan("contacts.delete");
+  const canDeleteTask = useCan("tasks.delete");
   const contact = getContact(id);
 
   const [tab, setTab] = useState<Tab>("notes");
@@ -98,17 +117,20 @@ export default function ContactDetailPage() {
   const dnc = contact.stage === "Do Not Contact";
   const openTasks = contactTasks.filter((t) => !t.completed).length;
 
-  const submitNote = (e: FormEvent) => {
+  const submitNote = async (e: FormEvent) => {
     e.preventDefault();
-    if (!note.trim()) return;
-    addNote(contact.id, note.trim());
-    setNote("");
-    notify("Note added");
+    if (!note.trim() || savingNote) return;
+    setSavingNote(true);
+    const ok = await addNote(contact.id, note.trim());
+    setSavingNote(false);
+    if (ok) {
+      setNote("");
+      notify("Note added");
+    }
   };
 
-  const log = (type: "email_sent" | "call_logged" | "meeting_held", label: string) => {
-    logInteraction(contact.id, type);
-    notify(`${label} logged for ${name}`);
+  const log = async (type: "email_sent" | "call_logged" | "meeting_held", label: string) => {
+    if (await logInteraction(contact.id, type)) notify(`${label} logged for ${name}`);
   };
 
   const tabs: { key: Tab; label: string; count: number }[] = [
@@ -143,9 +165,11 @@ export default function ContactDetailPage() {
             <Button variant="secondary" onClick={() => setEditOpen(true)}>
               <Pencil className="h-4 w-4" /> Edit
             </Button>
-            <Button variant="secondary" onClick={() => setDeleteOpen(true)} className="text-rose-600 hover:bg-rose-50">
-              <Trash2 className="h-4 w-4" /> Delete
-            </Button>
+            {canDeleteContact && (
+              <Button variant="secondary" onClick={() => setDeleteOpen(true)} className="text-rose-600 hover:bg-rose-50">
+                <Trash2 className="h-4 w-4" /> Delete
+              </Button>
+            )}
           </div>
         </div>
 
@@ -192,10 +216,9 @@ export default function ContactDetailPage() {
               <button
                 key={s}
                 type="button"
-                onClick={() => {
+                onClick={async () => {
                   if (active) return;
-                  setStage(contact.id, s);
-                  notify(`${name} moved to ${s}`);
+                  if (await setStage(contact.id, s)) notify(`${name} moved to ${s}`);
                 }}
                 className={cn(
                   "relative overflow-hidden rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition-all",
@@ -240,7 +263,7 @@ export default function ContactDetailPage() {
               {contact.jobTitle || "—"}
             </InfoRow>
             <InfoRow icon={<UserCircle2 className="h-4 w-4" />} label="Owner">
-              {contact.owner}
+              {getStaffName(contact.ownerId)}
             </InfoRow>
             <InfoRow icon={<Megaphone className="h-4 w-4" />} label="Lead source">
               {contact.source}
@@ -318,17 +341,18 @@ export default function ContactDetailPage() {
                       <p className="whitespace-pre-wrap text-sm text-slate-700">{n.content}</p>
                       <div className="mt-2 flex items-center justify-between">
                         <span className="text-xs text-slate-400">{formatDateTime(n.createdAt)}</span>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            deleteNote(contact.id, n.id);
-                            notify("Note deleted", "info");
-                          }}
-                          className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 sm:opacity-0 sm:group-hover:opacity-100"
-                          aria-label="Delete note"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        {(canDeleteAnyNote || n.authorId === me.id) && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              if (await deleteNote(contact.id, n.id)) notify("Note deleted", "info");
+                            }}
+                            className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600 sm:opacity-0 sm:group-hover:opacity-100"
+                            aria-label="Delete note"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                       </div>
                     </li>
                   ))}
@@ -360,7 +384,7 @@ export default function ContactDetailPage() {
                       setEditingTask(task);
                       setTaskOpen(true);
                     }}
-                    onDelete={setTaskToDelete}
+                    onDelete={canDeleteTask ? setTaskToDelete : undefined}
                   />
                 ))}
               </div>
@@ -383,9 +407,12 @@ export default function ContactDetailPage() {
         title="Delete contact?"
         message={`${name} and all their notes will be permanently removed. Related tasks will be kept but unlinked.`}
         onConfirm={() => {
-          deleteContact(contact.id);
-          notify(`${name} deleted`);
-          router.push("/contacts");
+          if (!canDeleteContact) return notify("Only an admin can delete contacts", "error");
+          void deleteContact(contact.id).then((ok) => {
+            if (!ok) return;
+            notify(`${name} deleted`);
+            router.push("/contacts");
+          });
         }}
       />
       <ConfirmDialog
@@ -394,9 +421,9 @@ export default function ContactDetailPage() {
         title="Delete task?"
         message={`"${taskToDelete?.title}" will be permanently removed.`}
         onConfirm={() => {
+          if (taskToDelete && !canDeleteTask) return notify("Only an admin can delete tasks", "error");
           if (taskToDelete) {
-            deleteTask(taskToDelete.id);
-            notify("Task deleted", "info");
+            void deleteTask(taskToDelete.id).then((ok) => ok && notify("Task deleted", "info"));
           }
         }}
       />

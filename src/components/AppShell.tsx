@@ -1,13 +1,16 @@
 "use client";
 
 import {
+  AlertTriangle,
   CheckCircle2,
   CheckSquare,
   Info,
   KanbanSquare,
   LayoutDashboard,
+  LogOut,
   Menu,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   Users,
@@ -17,6 +20,9 @@ import {
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { signOut } from "@/app/auth/actions";
+import { useAuth } from "@/lib/auth/AuthProvider";
+import { ROLE_LABELS } from "@/lib/auth/permissions";
 import { useCRM } from "@/lib/store";
 import { cn, todayKey } from "@/lib/utils";
 import { ContactFormModal } from "./ContactFormModal";
@@ -89,16 +95,42 @@ function SidebarContent({ onNavigate }: { onNavigate?: () => void }) {
           );
         })}
       </nav>
-      <div className="rounded-xl bg-slate-800/60 p-3">
-        <div className="flex items-center gap-3">
-          <span className="flex h-9 w-9 items-center justify-center rounded-full bg-indigo-500/20 text-sm font-semibold text-indigo-300">
-            AM
-          </span>
-          <div className="min-w-0">
-            <p className="truncate text-sm font-medium text-white">Alex Morgan</p>
-            <p className="truncate text-xs text-slate-400">Sales Manager · Demo</p>
-          </div>
+      <UserCard />
+    </div>
+  );
+}
+
+function userInitials(name: string, email: string): string {
+  const source = name.trim() || email.split("@")[0] || "?";
+  const parts = source.split(/[\s._-]+/).filter(Boolean);
+  return ((parts[0]?.[0] ?? "") + (parts[1]?.[0] ?? "")).toUpperCase() || "?";
+}
+
+function UserCard() {
+  const user = useAuth();
+  const displayName = user.fullName.trim() || user.email;
+  return (
+    <div className="rounded-xl bg-slate-800/60 p-3">
+      <div className="flex items-center gap-3">
+        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-indigo-500/20 text-sm font-semibold text-indigo-300">
+          {userInitials(user.fullName, user.email)}
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-sm font-medium text-white" title={displayName}>
+            {displayName}
+          </p>
+          <p className="truncate text-xs text-slate-400">{ROLE_LABELS[user.role]}</p>
         </div>
+        <form action={signOut}>
+          <button
+            type="submit"
+            className="rounded-md p-1.5 text-slate-400 transition-colors hover:bg-slate-700 hover:text-white"
+            aria-label="Sign out"
+            title="Sign out"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
+        </form>
       </div>
     </div>
   );
@@ -143,6 +175,8 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [query, setQuery] = useState("");
   const router = useRouter();
   const pathname = usePathname();
+  const { contacts, ready, loadError, refresh, refreshing } = useCRM();
+  const hasDemo = contacts.some((c) => c.isDemo);
 
   useEffect(() => setMobileOpen(false), [pathname]);
 
@@ -198,16 +232,34 @@ export function AppShell({ children }: { children: ReactNode }) {
             />
           </form>
           <div className="ml-auto flex items-center gap-2">
-            <span className="hidden rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-700 ring-1 ring-inset ring-amber-600/20 md:inline">
-              Demo data · stored locally
-            </span>
+            {hasDemo && (
+              <span
+                className="hidden rounded-full bg-amber-50 px-2.5 py-1 text-xs font-medium text-amber-700 ring-1 ring-inset ring-amber-600/20 md:inline"
+                title="Fictional sample records are present. They are removed before the clinic goes live."
+              >
+                Includes demo data
+              </span>
+            )}
             <Button onClick={() => setNewOpen(true)}>
               <Plus className="h-4 w-4" />
               <span className="hidden sm:inline">New contact</span>
             </Button>
           </div>
         </header>
-        <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">{children}</main>
+        <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
+          {!ready && loadError ? (
+            <div role="alert" className="mx-auto mt-10 max-w-md rounded-xl border border-rose-200 bg-white p-6 text-center shadow-sm">
+              <AlertTriangle className="mx-auto h-8 w-8 text-rose-500" />
+              <h2 className="mt-3 text-base font-semibold text-slate-900">Couldn&apos;t load CRM data</h2>
+              <p className="mt-1 text-sm text-slate-500">{loadError}</p>
+              <Button className="mt-4" onClick={() => void refresh()} disabled={refreshing}>
+                <RefreshCw className={refreshing ? "h-4 w-4 animate-spin" : "h-4 w-4"} /> Try again
+              </Button>
+            </div>
+          ) : (
+            children
+          )}
+        </main>
       </div>
 
       <ContactFormModal open={newOpen} onClose={() => setNewOpen(false)} />

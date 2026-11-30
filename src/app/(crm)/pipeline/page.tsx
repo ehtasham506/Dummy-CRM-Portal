@@ -6,11 +6,11 @@ import { useMemo, useState, type DragEvent } from "react";
 import { ContactFormModal } from "@/components/ContactFormModal";
 import { Avatar, Button, Card, inputClass, LoadingScreen, PageHeader } from "@/components/ui";
 import { useCRM } from "@/lib/store";
-import { LIFECYCLE_STAGES, SALES_REPS, type Contact, type LifecycleStage } from "@/lib/types";
+import { LIFECYCLE_STAGES, type Contact, type LifecycleStage } from "@/lib/types";
 import { cn, formatCurrency, fullName, STAGE_STYLES, timeAgo } from "@/lib/utils";
 
 export default function PipelinePage() {
-  const { contacts, ready, setStage, notify } = useCRM();
+  const { contacts, staff, ready, setStage, getStaffName, notify } = useCRM();
   const [query, setQuery] = useState("");
   const [owner, setOwner] = useState("");
   const [dragId, setDragId] = useState<string | null>(null);
@@ -21,7 +21,7 @@ export default function PipelinePage() {
     const q = query.trim().toLowerCase();
     const visible = contacts.filter(
       (c) =>
-        (!owner || c.owner === owner) &&
+        (!owner || (owner === "__unassigned" ? c.ownerId === null : c.ownerId === owner)) &&
         (!q || fullName(c).toLowerCase().includes(q) || c.company.toLowerCase().includes(q)),
     );
     return LIFECYCLE_STAGES.map((stage) => {
@@ -36,8 +36,7 @@ export default function PipelinePage() {
 
   const move = (c: Contact, stage: LifecycleStage) => {
     if (c.stage === stage) return;
-    setStage(c.id, stage);
-    notify(`${fullName(c)} moved to ${stage}`);
+    void setStage(c.id, stage).then((ok) => ok && notify(`${fullName(c)} moved to ${stage}`));
   };
 
   const onDrop = (e: DragEvent, stage: LifecycleStage) => {
@@ -71,9 +70,12 @@ export default function PipelinePage() {
             </div>
             <select className={cn(inputClass, "w-36")} value={owner} onChange={(e) => setOwner(e.target.value)}>
               <option value="">All owners</option>
-              {SALES_REPS.map((s) => (
-                <option key={s}>{s}</option>
+              {staff.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {getStaffName(s.id)}
+                </option>
               ))}
+              <option value="__unassigned">Unassigned</option>
             </select>
             <Button onClick={() => setNewStage("Subscriber")}>
               <Plus className="h-4 w-4" /> Add contact
