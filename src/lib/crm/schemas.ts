@@ -7,6 +7,7 @@
  */
 import { z } from "zod";
 import { LEAD_SOURCES, LIFECYCLE_STAGES, TASK_PRIORITIES, TASK_TYPES } from "@/lib/types";
+import { isAdminAuditActivity } from "./constants";
 
 export const ACTIVITY_TYPES = [
   "contact_created",
@@ -27,7 +28,7 @@ export const ACTIVITY_TYPES = [
   "data_imported",
 ] as const;
 
-export { CLEAR_ALL_PHRASE } from "./constants";
+export { ADMIN_AUDIT_ACTIVITY_TYPES, CLEAR_ALL_PHRASE, isAdminAuditActivity } from "./constants";
 
 export const idSchema = z.string().uuid("Invalid id");
 export const idListSchema = z.array(idSchema).min(1, "Nothing selected").max(500, "Too many records at once");
@@ -139,7 +140,7 @@ const backupTaskSchema = z.object({
 });
 
 const backupActivitySchema = z.object({
-  type: z.enum(ACTIVITY_TYPES),
+  type: z.enum(ACTIVITY_TYPES).refine((t) => !isAdminAuditActivity(t), "Backups cannot contain admin audit entries"),
   description: z.string().max(500),
   contactId: legacyId.nullable().optional(),
   timestamp: optionalTimestamp,

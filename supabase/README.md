@@ -19,7 +19,7 @@ supabase/
 │   ├── review_demo_links.sql         READ-ONLY: real records linked to demo contacts (block cleanup)
 │   └── handover_finalize.sql         go-live: delete demo data AND drop all demo tools
 └── tests/
-    └── rls_security_tests.sql        97 permission checks; changes nothing
+    └── rls_security_tests.sql        103 permission checks; changes nothing
 ```
 
 ---
@@ -96,7 +96,7 @@ Paste `tests/rls_security_tests.sql` into the SQL Editor and run it.
 - It creates temporary test users, impersonates them, tries allowed and forbidden actions,
   then **rolls everything back**.
 - **Every row must show `passed = true`**, and the final `SUMMARY` row should read
-  `97 passed, 0 failed, 97 total`.
+  `103 passed, 0 failed, 103 total`.
 - Re-run it after **any** change to policies, grants or functions.
 - It also checks that any table or function added later starts **locked** (no access
   for signed-out visitors or users until explicitly granted).

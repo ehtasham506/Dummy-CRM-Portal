@@ -9,8 +9,9 @@
 -- 3. import_crm_backup(jsonb): ADMIN-ONLY, all-or-nothing import of a JSON
 --    backup (or data left in a browser's localStorage by the old version of
 --    the app). Keeps original dates, maps old ids to new ones, assigns owners
---    by matching staff names, and never trusts ownership/audit fields from the
---    file: created_by / author = the importing admin, is_demo = false.
+--    (active staff only) by matching names, and never trusts ownership/audit
+--    fields from the file: created_by / author = the importing admin,
+--    is_demo = false.
 --
 -- If step 1 fails with "could not create unique index", two contacts already
 -- share an email address: fix or merge them, then re-run this file.
@@ -45,9 +46,16 @@ alter table public.activities add constraint activities_type_check check (type i
 --                     completedAt, contactId, createdAt }],
 --     "activities":[{ type, description, contactId, timestamp }] }
 --
--- Contacts whose email already exists are SKIPPED (with their notes, tasks
--- and activities), so importing the same backup twice does not duplicate it.
--- Any invalid value aborts the whole import (nothing is written).
+-- Rules:
+--   * Contacts whose email already exists are SKIPPED (with their notes, tasks
+--     and activities), so importing the same backup twice does not duplicate it.
+--   * Every contactId used by a task or activity must belong to a contact in
+--     the same backup; duplicate contact ids are rejected.
+--   * Owners are matched to ACTIVE staff only (by name, or by ownerId).
+--   * A missing lastContactedAt stays empty (never set to the import time).
+--   * Admin audit entries (demo_data_reset, demo_data_removed, data_cleared,
+--     data_imported) cannot be imported, so the audit log cannot be forged.
+--   * Any invalid value aborts the whole import: nothing is written.
 -- -----------------------------------------------------------------------------
 create or replace function public.import_crm_backup(p_payload jsonb)
 returns jsonb
@@ -98,11 +106,16 @@ begin
     if jsonb_typeof(c) <> 'object' then
       raise exception 'Invalid contact entry' using errcode = '22023';
     end if;
+    if c ? 'id' and (id_map ? (c ->> 'id') or skipped_ids ? (c ->> 'id')) then
+      raise exception 'The backup contains duplicate contact ids' using errcode = '22023';
+    end if;
 
     v_email := lower(btrim(coalesce(c ->> 'email', '')));
     existing_id := null;
     if v_email <> '' then
-      select id into existing_id from public.contacts where lower(email) = v_email limit 1;
+      select id into existing_id from public.contacts
+      where email <> '' and lower(email) = v_email
+      limit 1;
     end if;
     if existing_id is not null then
       if c ? 'id' then skipped_ids := skipped_ids || jsonb_build_object(c ->> 'id', existing_id); end if;
@@ -110,6 +123,7 @@ begin
       continue;
     end if;
 
+    -- Owner: active staff only (by name first, then by id).
     v_owner := null;
     if nullif(btrim(coalesce(c ->> 'owner', '')), '') is not null then
       select p.id into v_owner from public.profiles p
@@ -117,7 +131,8 @@ begin
       order by p.created_at limit 1;
     end if;
     if v_owner is null and c ? 'ownerId' then
-      select p.id into v_owner from public.profiles p where p.id::text = c ->> 'ownerId';
+      select p.id into v_owner from public.profiles p
+      where p.is_active and p.id::text = c ->> 'ownerId';
     end if;
 
     new_id := gen_random_uuid();
@@ -140,7 +155,9 @@ begin
       coalesce((c ->> 'dealValue')::numeric, 0),
       least(coalesce((c ->> 'createdAt')::timestamptz, v_now), v_now),
       least(coalesce((c ->> 'updatedAt')::timestamptz, v_now), v_now),
-      least((c ->> 'lastContactedAt')::timestamptz, v_now),
+      -- LEAST() ignores NULLs, so a missing value must stay NULL explicitly.
+      case when nullif(c ->> 'lastContactedAt', '') is null then null
+           else least((c ->> 'lastContactedAt')::timestamptz, v_now) end,
       auth.uid(),
       false
     );
@@ -161,6 +178,9 @@ begin
     end if;
     if t ->> 'contactId' is not null and skipped_ids ? (t ->> 'contactId') then
       continue; -- belongs to a contact that was already in the CRM
+    end if;
+    if t ->> 'contactId' is not null and not (id_map ? (t ->> 'contactId')) then
+      raise exception 'A task or activity refers to a contact that is not in the backup' using errcode = '22023';
     end if;
     v_contact := case when t ->> 'contactId' is null then null else (id_map ->> (t ->> 'contactId'))::uuid end;
 
@@ -189,8 +209,14 @@ begin
     if jsonb_typeof(a) <> 'object' then
       raise exception 'Invalid activity entry' using errcode = '22023';
     end if;
+    if a ->> 'type' in ('demo_data_reset', 'demo_data_removed', 'data_cleared', 'data_imported') then
+      raise exception 'Backups cannot contain admin audit entries' using errcode = '22023';
+    end if;
     if a ->> 'contactId' is not null and skipped_ids ? (a ->> 'contactId') then
       continue;
+    end if;
+    if a ->> 'contactId' is not null and not (id_map ? (a ->> 'contactId')) then
+      raise exception 'A task or activity refers to a contact that is not in the backup' using errcode = '22023';
     end if;
     insert into public.activities (type, description, contact_id, actor_id, created_at, is_demo)
     values (
@@ -217,5 +243,7 @@ begin
 end;
 $$;
 
-revoke execute on function public.import_crm_backup(jsonb) from public, anon;
+-- Signed-in users only; the function itself refuses anyone who is not an
+-- active admin. service_role does not need it (the app imports as the admin).
+revoke execute on function public.import_crm_backup(jsonb) from public, anon, service_role;
 grant  execute on function public.import_crm_backup(jsonb) to authenticated;

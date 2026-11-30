@@ -143,7 +143,7 @@ begin
 
     -- Destructive RPCs: signed-in users only (each re-checks admin); never anon or service_role.
     v_text := '';
-    foreach v_fn in array array['reset_demo_data()', 'remove_demo_data()', 'clear_all_crm_data(text)'] loop
+    foreach v_fn in array array['reset_demo_data()', 'remove_demo_data()', 'clear_all_crm_data(text)', 'import_crm_backup(jsonb)'] loop
       if to_regprocedure('public.' || v_fn) is not null then
         foreach v_role in array array['anon', 'service_role'] loop
           if has_function_privilege(v_role, ('public.' || v_fn)::regprocedure, 'EXECUTE') then
@@ -153,7 +153,7 @@ begin
       end if;
     end loop;
     ok := (v_text = ''); info := case when ok then 'anon and service_role denied' else 'executable by: ' || v_text end;
-    names := names || 'Catalog: destructive RPCs cannot be executed by anon or service_role'::text; passes := passes || ok; details := details || info;
+    names := names || 'Catalog: admin RPCs (reset, remove, clear, import) cannot be executed by anon or service_role'::text; passes := passes || ok; details := details || info;
 
     -- ======================= ACCOUNT CREATION =======================
     insert into auth.users (id, instance_id, aud, role, email, raw_user_meta_data, raw_app_meta_data, created_at, updated_at)
@@ -711,6 +711,100 @@ begin
     exception when invalid_parameter_value then ok := true; info := sqlerrm;
     end;
     names := names || 'Admin import: malformed payload rejected'::text; passes := passes || ok; details := details || info;
+
+    -- (a) a missing lastContactedAt stays NULL (LEAST() ignores NULLs)
+    begin
+      perform public.import_crm_backup(jsonb_build_object('contacts', jsonb_build_array(
+        jsonb_build_object('id', 'nl-1', 'firstName', 'Never', 'lastName', 'Contacted', 'email', 'never.contacted.' || sfx || '@test.invalid'),
+        jsonb_build_object('id', 'nl-2', 'firstName', 'Null', 'lastName', 'Contacted', 'email', 'null.contacted.' || sfx || '@test.invalid',
+                           'lastContactedAt', null))));
+      select count(*) into n from public.contacts
+      where email in ('never.contacted.' || sfx || '@test.invalid', 'null.contacted.' || sfx || '@test.invalid')
+        and last_contacted_at is null;
+      ok := (n = 2); info := n || ' of 2 contacts kept last_contacted_at = NULL';
+    exception when others then ok := false; info := sqlerrm;
+    end;
+    names := names || 'Admin import: a missing lastContactedAt stays empty (not set to the import time)'::text; passes := passes || ok; details := details || info;
+
+    -- (b) a task referencing a contact that is not in the backup aborts the import
+    begin
+      begin
+        perform public.import_crm_backup(jsonb_build_object(
+          'contacts', jsonb_build_array(jsonb_build_object('id', 'ok-1', 'firstName', 'Orphan', 'email', 'orphan.task.' || sfx || '@test.invalid')),
+          'tasks',    jsonb_build_array(jsonb_build_object('title', 'Ghost task', 'dueDate', '2026-01-01', 'contactId', 'ghost-id'))));
+        ok := false; info := 'import accepted an unknown contactId';
+      exception when invalid_parameter_value then
+        ok := sqlerrm = 'A task or activity refers to a contact that is not in the backup'; info := sqlerrm;
+      end;
+      select count(*) into n from public.contacts where email = 'orphan.task.' || sfx || '@test.invalid';
+      select count(*) into n2 from public.tasks where title = 'Ghost task';
+      ok := ok and n = 0 and n2 = 0; info := info || '; ' || n || ' contacts and ' || n2 || ' tasks written';
+    end;
+    names := names || 'Admin import: a task with an unknown contactId aborts and writes nothing'::text; passes := passes || ok; details := details || info;
+
+    -- (c) an activity referencing a contact that is not in the backup aborts the import
+    begin
+      begin
+        perform public.import_crm_backup(jsonb_build_object(
+          'contacts',   jsonb_build_array(jsonb_build_object('id', 'ok-2', 'firstName', 'Orphan', 'email', 'orphan.activity.' || sfx || '@test.invalid')),
+          'activities', jsonb_build_array(jsonb_build_object('type', 'call_logged', 'description', 'Ghost call', 'contactId', 'ghost-id'))));
+        ok := false; info := 'import accepted an unknown contactId';
+      exception when invalid_parameter_value then
+        ok := sqlerrm = 'A task or activity refers to a contact that is not in the backup'; info := sqlerrm;
+      end;
+      select count(*) into n from public.contacts where email = 'orphan.activity.' || sfx || '@test.invalid';
+      select count(*) into n2 from public.activities where description = 'Ghost call';
+      ok := ok and n = 0 and n2 = 0; info := info || '; ' || n || ' contacts and ' || n2 || ' activities written';
+    end;
+    names := names || 'Admin import: an activity with an unknown contactId aborts and writes nothing'::text; passes := passes || ok; details := details || info;
+
+    -- (d) duplicate contact ids in one backup are rejected
+    begin
+      begin
+        perform public.import_crm_backup(jsonb_build_object('contacts', jsonb_build_array(
+          jsonb_build_object('id', 'dup-1', 'firstName', 'First',  'email', 'dup.first.'  || sfx || '@test.invalid'),
+          jsonb_build_object('id', 'dup-1', 'firstName', 'Second', 'email', 'dup.second.' || sfx || '@test.invalid'))));
+        ok := false; info := 'duplicate contact ids accepted';
+      exception when invalid_parameter_value then
+        ok := sqlerrm = 'The backup contains duplicate contact ids'; info := sqlerrm;
+      end;
+      select count(*) into n from public.contacts where email like 'dup.%.' || sfx || '@test.invalid';
+      ok := ok and n = 0; info := info || '; ' || n || ' contacts written';
+    end;
+    names := names || 'Admin import: duplicate contact ids are rejected and nothing is written'::text; passes := passes || ok; details := details || info;
+
+    -- (e) ownerId may only point at an ACTIVE profile (signup_id is inactive)
+    begin
+      perform public.import_crm_backup(jsonb_build_object('contacts', jsonb_build_array(
+        jsonb_build_object('id', 'own-1', 'firstName', 'Owned', 'lastName', 'Inactive', 'email', 'owned.inactive.' || sfx || '@test.invalid',
+                           'ownerId', signup_id::text),
+        jsonb_build_object('id', 'own-2', 'firstName', 'Owned', 'lastName', 'Active', 'email', 'owned.active.' || sfx || '@test.invalid',
+                           'ownerId', staff_id::text))));
+      select count(*) into n from public.contacts where email = 'owned.inactive.' || sfx || '@test.invalid' and owner_id is null;
+      select count(*) into n2 from public.contacts where email = 'owned.active.' || sfx || '@test.invalid' and owner_id = staff_id;
+      ok := (n = 1 and n2 = 1);
+      info := case when n = 1 then 'inactive owner not assigned' else 'INACTIVE OWNER ASSIGNED' end ||
+              '; ' || case when n2 = 1 then 'active owner assigned' else 'active owner missing' end;
+    exception when others then ok := false; info := sqlerrm;
+    end;
+    names := names || 'Admin import: ownerId of an inactive account is not assigned (active is)'::text; passes := passes || ok; details := details || info;
+
+    -- (f) admin audit entries cannot be imported (the audit log cannot be forged)
+    begin
+      select count(*) into n2 from public.activities where type = 'data_cleared';
+      begin
+        perform public.import_crm_backup(jsonb_build_object(
+          'contacts',   jsonb_build_array(jsonb_build_object('id', 'aud-1', 'firstName', 'Audit', 'email', 'audit.forge.' || sfx || '@test.invalid')),
+          'activities', jsonb_build_array(jsonb_build_object('type', 'data_cleared', 'description', 'Forged: all data cleared', 'timestamp', '2020-01-01T00:00:00Z'))));
+        ok := false; info := 'audit entry imported';
+      exception when invalid_parameter_value then
+        ok := sqlerrm = 'Backups cannot contain admin audit entries'; info := sqlerrm;
+      end;
+      select count(*) into n from public.contacts where email = 'audit.forge.' || sfx || '@test.invalid';
+      ok := ok and n = 0 and n2 = (select count(*) from public.activities where type = 'data_cleared');
+      info := info || '; ' || n || ' contacts written, audit log unchanged';
+    end;
+    names := names || 'Admin import: admin audit entries (e.g. data_cleared) are rejected and nothing is written'::text; passes := passes || ok; details := details || info;
 
     begin
       delete from public.contact_notes where id = n_admin;

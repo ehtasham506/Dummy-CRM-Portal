@@ -89,6 +89,13 @@ describe("database error messages never leak internals", () => {
       "Demo data was not removed: real records are linked to demo contacts (2 notes, 1 tasks, 3 activities). Nothing was deleted. Review those records first (an administrator can list them with supabase/setup/review_demo_links.sql).",
     ],
     [{ code: "P0001", message: "Demo data was not removed: real records are linked to demo contacts (2 notes) -- plus injected text" }, GENERIC_ERROR],
+    // import_crm_backup() (migration 0006)
+    [{ code: "22023", message: "The backup contains duplicate contact ids" }, "The backup contains duplicate contact ids."],
+    [
+      { code: "22023", message: "A task or activity refers to a contact that is not in the backup" },
+      "A task or activity refers to a contact that is not in the backup.",
+    ],
+    [{ code: "22023", message: "Backups cannot contain admin audit entries" }, "Backups cannot contain admin audit entries."],
     [{ code: "XX000", message: "internal error at /var/lib/postgresql relation public.secret" }, GENERIC_ERROR],
     [null, GENERIC_ERROR],
   ])("%j", (error, expected) => {
@@ -128,6 +135,45 @@ describe("backup round-trip", () => {
     expect(backup.contacts[0].owner).toBe("Dr Smith");
     expect(backup.contacts[0]).not.toHaveProperty("isDemo");
     expect(backupSchema.safeParse(JSON.parse(JSON.stringify(backup))).success).toBe(true);
+  });
+
+  it("exports leave out admin audit entries, so the export can be re-imported", () => {
+    const at = "2026-01-01T00:00:00Z";
+    const backup = buildBackup(
+      {
+        contacts: [],
+        tasks: [],
+        activities: [
+          { id: "a1", type: "call_logged", description: "Logged a call", contactId: null, timestamp: at },
+          { id: "a2", type: "data_cleared", description: "All CRM data was cleared", contactId: null, timestamp: at },
+          { id: "a3", type: "demo_data_reset", description: "Demo data was reset", contactId: null, timestamp: at },
+          { id: "a4", type: "data_imported", description: "Backup imported", contactId: null, timestamp: at },
+        ],
+      },
+      [],
+    );
+    expect(backup.activities.map((a) => a.type)).toEqual(["call_logged"]);
+    expect(backupSchema.safeParse(JSON.parse(JSON.stringify(backup))).success).toBe(true);
+  });
+
+  it.each(["demo_data_reset", "demo_data_removed", "data_cleared", "data_imported"])(
+    "import validation rejects the admin audit type %s",
+    (type) => {
+      const result = backupSchema.safeParse({
+        contacts: [{ firstName: "A" }],
+        activities: [{ type, description: "forged", timestamp: "2020-01-01T00:00:00Z" }],
+      });
+      expect(result.success).toBe(false);
+      if (!result.success) expect(result.error.issues[0]?.message).toBe("Backups cannot contain admin audit entries");
+    },
+  );
+
+  it("import validation still accepts ordinary activity types", () => {
+    const result = backupSchema.safeParse({
+      contacts: [{ firstName: "A" }],
+      activities: [{ type: "note_added", description: "Note added", timestamp: "2020-01-01T00:00:00Z" }],
+    });
+    expect(result.success).toBe(true);
   });
 
   it("accepts the OLD localStorage format (owner names, string ids)", () => {

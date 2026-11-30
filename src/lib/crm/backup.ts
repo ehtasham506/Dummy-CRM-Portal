@@ -6,6 +6,7 @@
  * the old key (so an admin can import it into Supabase) and deletes it.
  */
 import type { Activity, Contact, StaffMember, Task } from "@/lib/types";
+import { isAdminAuditActivity } from "./constants";
 
 /** Key used by the pre-Supabase version of the app. */
 export const LEGACY_STORAGE_KEY = "dummy-crm-portal:v1";
@@ -19,7 +20,11 @@ export interface BackupFile {
   activities: Activity[];
 }
 
-/** Export current data. Owners are written by name so imports can match them to staff. */
+/**
+ * Export current data. Owners are written by name so imports can match them
+ * to staff. Admin audit entries are left out: they describe this database,
+ * and imports reject them so the audit log cannot be forged.
+ */
 export function buildBackup(
   data: { contacts: Contact[]; tasks: Task[]; activities: Activity[] },
   staff: StaffMember[],
@@ -31,7 +36,7 @@ export function buildBackup(
     exportedAt: new Date().toISOString(),
     contacts: data.contacts.map(({ isDemo: _demo, ...c }) => ({ ...c, owner: (c.ownerId && names.get(c.ownerId)) || "" })),
     tasks: data.tasks,
-    activities: data.activities,
+    activities: data.activities.filter((a) => !isAdminAuditActivity(a.type)),
   };
 }
 

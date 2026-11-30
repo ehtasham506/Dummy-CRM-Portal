@@ -36,6 +36,10 @@ const SAFE_SQL_MESSAGES = new Set([
   "Invalid activity entry",
   "Contact not found",
   "Invalid interaction type",
+  // import_crm_backup() (migration 0006)
+  "The backup contains duplicate contact ids",
+  "A task or activity refers to a contact that is not in the backup",
+  "Backups cannot contain admin audit entries",
 ]);
 
 const DEMO_LINKS_BLOCKED =
