@@ -2,7 +2,7 @@
 -- SETUP 01 — Promote the first Admin
 -- =============================================================================
 -- Before running:
---   1. Run all files in supabase/migrations/ (0001 → 0005).
+--   1. Run all files in supabase/migrations/ (0001 → 0006).
 --   2. Supabase Dashboard → Authentication → Users → "Add user".
 --      Create the clinic admin's account there (Supabase stores only a hash
 --      of the password; it is never written into this project).
